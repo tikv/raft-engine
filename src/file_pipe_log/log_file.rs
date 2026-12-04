@@ -82,6 +82,11 @@ impl<F: FileSystem> LogFileWriter<F> {
         self.sync()
     }
 
+    pub(super) fn try_close(&mut self) -> IoResult<()> {
+        self.truncate()?;
+        self.try_sync()
+    }
+
     pub fn truncate(&mut self) -> IoResult<()> {
         if self.written < self.capacity {
             fail_point!("file_pipe_log::log_file_writer::skip_truncate", |_| {
@@ -118,10 +123,14 @@ impl<F: FileSystem> LogFileWriter<F> {
         Ok(())
     }
 
-    pub fn sync(&mut self) -> IoResult<()> {
+    fn try_sync(&mut self) -> IoResult<()> {
         let _t = StopWatch::new(&*LOG_SYNC_DURATION_HISTOGRAM);
+        self.handle.sync()
+    }
+
+    pub fn sync(&mut self) -> IoResult<()> {
         // Panic if sync fails, in case of data loss.
-        self.handle.sync().unwrap();
+        self.try_sync().unwrap();
         Ok(())
     }
 
