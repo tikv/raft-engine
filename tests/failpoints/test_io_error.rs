@@ -126,6 +126,85 @@ fn test_file_write_error() {
     assert_eq!(engine.last_index(2).unwrap(), 1);
 }
 
+#[test]
+fn test_drop_sync_error() {
+    let dir = tempfile::Builder::new()
+        .prefix("test_drop_sync_error")
+        .tempdir()
+        .unwrap();
+    let cfg = Config {
+        dir: dir.path().to_str().unwrap().to_owned(),
+        target_file_size: ReadableSize::kb(4),
+        purge_threshold: ReadableSize::kb(16),
+        enable_log_recycle: true,
+        format_version: Version::V2,
+        ..Default::default()
+    };
+    let fs = Arc::new(ObfuscatedFileSystem::default());
+    let entry = vec![b'x'; 1024];
+
+    // Direct drop of Engine (DualPipes) while sync fails should not panic or abort.
+    {
+        let engine = Engine::open_with_file_system(cfg.clone(), fs.clone()).unwrap();
+        engine
+            .write(&mut generate_batch(1, 1, 2, Some(&entry)), true)
+            .unwrap();
+        let _f = FailGuard::new("log_fd::sync::err", "return");
+        drop(engine);
+    }
+    {
+        let engine = Engine::open_with_file_system(cfg.clone(), fs.clone()).unwrap();
+        assert_eq!(engine.first_index(1).unwrap(), 1);
+        assert_eq!(engine.last_index(1).unwrap(), 1);
+    }
+
+    // Unwinding drop of Engine after an active write sync panic should not
+    // double-panic and abort.
+    {
+        let engine = Engine::open_with_file_system(cfg.clone(), fs.clone()).unwrap();
+        let entry_ref = &entry;
+        let _f = FailGuard::new("log_fd::sync::err", "return");
+        assert!(
+            catch_unwind_silent(move || {
+                let _ = engine.write(&mut generate_batch(1, 2, 3, Some(entry_ref)), true);
+            })
+            .is_err()
+        );
+    }
+    {
+        let engine = Engine::open_with_file_system(cfg.clone(), fs.clone()).unwrap();
+        assert_eq!(engine.first_index(1).unwrap(), 1);
+    }
+
+    // Recycled-file cleanup still runs during SinglePipe::drop when try_close fails.
+    {
+        let engine = Engine::open_with_file_system(cfg.clone(), fs.clone()).unwrap();
+        for idx in 2..20 {
+            engine
+                .write(&mut generate_batch(1, idx, idx + 1, Some(&entry)), true)
+                .unwrap();
+        }
+        assert!(engine.file_span(LogQueue::Append).1 > 2);
+        engine.compact_to(1, 19);
+        engine.purge_expired_files().unwrap();
+        assert!(engine.file_span(LogQueue::Append).0 > 1);
+
+        let _f = FailGuard::new("log_fd::sync::err", "return");
+        drop(engine);
+    }
+    let reserved_count = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(parse_reserved_file_name)
+                .is_some()
+        })
+        .count();
+    assert!(reserved_count > 0);
+}
+
 fn test_file_rotate_error(restart_after_failure: bool) {
     let dir = tempfile::Builder::new()
         .prefix("test_file_rotate_error")
