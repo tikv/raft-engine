@@ -74,7 +74,7 @@ pub(super) struct SinglePipe<F: FileSystem> {
 impl<F: FileSystem> Drop for SinglePipe<F> {
     fn drop(&mut self) {
         let mut writable_file = self.writable_file.lock();
-        if let Err(e) = writable_file.writer.close() {
+        if let Err(e) = writable_file.writer.try_close() {
             error!("error while closing the active writer: {e}");
         }
         let mut recycled_files = self.recycled_files.write();
