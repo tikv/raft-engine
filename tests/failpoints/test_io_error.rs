@@ -34,6 +34,83 @@ fn test_file_open_error() {
 }
 
 #[test]
+fn test_file_open_sync_error() {
+    let dir = tempfile::Builder::new()
+        .prefix("test_file_open_sync_error")
+        .tempdir()
+        .unwrap();
+    let cfg = Config {
+        dir: dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        ..Default::default()
+    };
+    let fs = Arc::new(ObfuscatedFileSystem::default());
+
+    // Failure on the first file (Append queue) must fail open and clean up so a
+    // retry cannot silently succeed while sync is still failing.
+    {
+        let _f = FailGuard::new("log_fd::sync::err", "return");
+        assert!(Engine::open_with_file_system(cfg.clone(), fs.clone()).is_err());
+        assert!(Engine::open_with_file_system(cfg.clone(), fs.clone()).is_err());
+    }
+
+    // Partial initialization: Append queue succeeds (1st sync), Rewrite queue
+    // fails (2nd sync). Even when cleanup deletion is skipped (leaving an
+    // unsynced header-only file on disk), retrying while sync is still failing
+    // must NOT bypass header durability.
+    let partial_dir = tempfile::Builder::new()
+        .prefix("test_file_open_partial_sync_error")
+        .tempdir()
+        .unwrap();
+    let partial_cfg = Config {
+        dir: partial_dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        ..Default::default()
+    };
+    {
+        let _f_del = FailGuard::new("default_fs::delete_skipped", "return");
+        let _f = FailGuard::new("log_fd::sync::err", "1*off->return");
+        assert!(Engine::open_with_file_system(partial_cfg.clone(), fs.clone()).is_err());
+        assert!(Engine::open_with_file_system(partial_cfg.clone(), fs.clone()).is_err());
+    }
+    let engine = Engine::open_with_file_system(partial_cfg, fs.clone()).unwrap();
+    drop(engine);
+
+    // Once the fault clears on the first dir, open recovers cleanly.
+    let engine = Engine::open_with_file_system(cfg, fs.clone()).unwrap();
+    drop(engine);
+
+    // Repaired aligned V2 header preserves configured Version::V2 + alignment.
+    let aligned_dir = tempfile::Builder::new()
+        .prefix("test_broken_aligned_v2_header")
+        .tempdir()
+        .unwrap();
+    let aligned_cfg = Config {
+        dir: aligned_dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        recovery_mode: RecoveryMode::TolerateTailCorruption,
+        ..Default::default()
+    };
+    {
+        let _f = FailGuard::new("file_pipe_log::open::force_set_alignment", "return");
+        let engine = Engine::open(aligned_cfg.clone()).unwrap();
+        drop(engine);
+
+        let rw_path = FileId::new(LogQueue::Rewrite, 1).build_file_path(aligned_dir.path());
+        let v2_len = std::fs::metadata(&rw_path).unwrap().len() as usize;
+        std::fs::write(&rw_path, vec![0u8; v2_len]).unwrap();
+
+        let engine = Engine::open(aligned_cfg).unwrap();
+        let raw = std::fs::read(&rw_path).unwrap();
+        assert_eq!(raw.len(), v2_len);
+        // Header magic (53B) + Version::V2 (8B BE) + alignment=16 (8B BE).
+        assert_eq!(u64::from_be_bytes(raw[53..61].try_into().unwrap()), 2);
+        assert_eq!(u64::from_be_bytes(raw[61..69].try_into().unwrap()), 16);
+        drop(engine);
+    }
+}
+
+#[test]
 fn test_file_read_error() {
     let dir = tempfile::Builder::new()
         .prefix("test_file_read_error")
