@@ -135,42 +135,25 @@ impl<F: FileSystem> SinglePipe<F> {
         } else {
             None
         };
-        let (
-            file_seq,
-            file_path_id,
-            file_handle,
-            file_size,
-            reset_header,
-            sync_header,
-            file_format,
-        ) = {
-            let f = active_files.last_mut().unwrap();
-            let file_size = if no_active_files {
-                0
+        let (file_seq, file_path_id, file_handle, initial_format) = {
+            let f = active_files.last().unwrap();
+            (f.seq, f.path_id, f.handle.clone(), f.format)
+        };
+        let mut reset_header = no_active_files;
+        let open_writer = (|| -> Result<WritableFile<F>> {
+            let file_size = file_handle.file_size()?;
+            reset_header = no_active_files || needs_header_reset(file_size, initial_format);
+            let file_format = if reset_header {
+                default_format
             } else {
-                f.handle.file_size()?
+                initial_format
             };
-            let reset_header = no_active_files || needs_header_reset(file_size, f.format);
-            if reset_header {
-                f.format = default_format;
-            }
             // Persist the header (and directory entry) both when writing a new
             // or reset header and when reopening an empty header-only file, so
             // retries after a partial open or failed cleanup cannot bypass
             // header durability.
             let sync_header =
-                reset_header || file_size == LogFileFormat::encoded_len(f.format.version);
-            (
-                f.seq,
-                f.path_id,
-                f.handle.clone(),
-                file_size,
-                reset_header,
-                sync_header,
-                f.format,
-            )
-        };
-        let open_writer = (|| -> Result<WritableFile<F>> {
+                reset_header || file_size == LogFileFormat::encoded_len(file_format.version);
             let mut writer = build_file_writer_with_size(
                 file_system.as_ref(),
                 file_handle.clone(),
@@ -192,7 +175,10 @@ impl<F: FileSystem> SinglePipe<F> {
             })
         })();
         let writable_file = match open_writer {
-            Ok(w) => w,
+            Ok(w) => {
+                active_files.last_mut().unwrap().format = w.format;
+                w
+            }
             Err(e) => {
                 if let Some(path) = created_path {
                     drop(file_handle);
@@ -1070,5 +1056,74 @@ mod tests {
             LogFileFormat::new(Version::V1, 0)
         );
         drop(engine);
+    }
+
+    struct PrefilledCreateFileSystem {
+        inner: DefaultFileSystem,
+        prefill_bytes: usize,
+    }
+
+    impl FileSystem for PrefilledCreateFileSystem {
+        type Handle = <DefaultFileSystem as FileSystem>::Handle;
+        type Reader = <DefaultFileSystem as FileSystem>::Reader;
+        type Writer = <DefaultFileSystem as FileSystem>::Writer;
+
+        fn create<P: AsRef<Path>>(&self, path: P) -> std::io::Result<Self::Handle> {
+            std::fs::write(&path, vec![0xAAu8; self.prefill_bytes])?;
+            self.inner.create(path)
+        }
+
+        fn open<P: AsRef<Path>>(&self, path: P, perm: Permission) -> std::io::Result<Self::Handle> {
+            self.inner.open(path, perm)
+        }
+
+        fn delete<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
+            self.inner.delete(path)
+        }
+
+        fn rename<P: AsRef<Path>>(&self, src_path: P, dst_path: P) -> std::io::Result<()> {
+            self.inner.rename(src_path, dst_path)
+        }
+
+        fn new_reader(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Reader> {
+            self.inner.new_reader(handle)
+        }
+
+        fn new_writer(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Writer> {
+            self.inner.new_writer(handle)
+        }
+    }
+
+    #[test]
+    fn test_open_truncates_stale_tail_from_prefilled_create() {
+        let dir = Builder::new()
+            .prefix("test_open_truncates_stale_tail_from_prefilled_create")
+            .tempdir()
+            .unwrap();
+        let cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V2,
+            ..Default::default()
+        };
+        let fs = Arc::new(PrefilledCreateFileSystem {
+            inner: DefaultFileSystem,
+            prefill_bytes: 512,
+        });
+        let pipe =
+            new_test_pipe(&cfg, vec![dir.path().to_path_buf()], LogQueue::Append, fs).unwrap();
+        drop(pipe);
+
+        let append_path =
+            FileId::new(LogQueue::Append, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let v2_len = LogFileFormat::encoded_len(Version::V2);
+        assert_eq!(
+            std::fs::metadata(&append_path).unwrap().len() as usize,
+            v2_len,
+            "close must truncate stale trailing bytes from a non-empty newly created file"
+        );
+        assert_eq!(
+            read_file_format(&append_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
     }
 }
