@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File as StdFile;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,7 +13,7 @@ use log::error;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::config::Config;
-use crate::env::{FileSystem, Permission};
+use crate::env::{FileSystem, Handle, Permission};
 use crate::errors::is_no_space_err;
 use crate::event_listener::EventListener;
 use crate::metrics::*;
@@ -23,8 +23,10 @@ use crate::pipe_log::{
 use crate::{Error, Result, perf_context};
 
 use super::format::{FileNameExt, LogFileFormat, build_reserved_file_name};
-use super::log_file::build_file_reader;
-use super::log_file::{LogFileWriter, build_file_writer};
+use super::log_file::{
+    LogFileWriter, build_file_reader, build_file_writer, build_file_writer_with_size,
+    needs_header_reset,
+};
 
 pub type PathId = usize;
 pub type Paths = Vec<PathBuf>;
@@ -118,30 +120,75 @@ impl<F: FileSystem> SinglePipe<F> {
 
         // Open or create active file.
         let no_active_files = active_files.is_empty();
-        if no_active_files {
+        let created_path = if no_active_files {
             let path_id = find_available_dir(&paths, cfg.target_file_size.0 as usize);
             let file_id = FileId::new(queue, DEFAULT_FIRST_FILE_SEQ);
             let path = file_id.build_file_path(&paths[path_id]);
             active_files.push(File {
                 seq: file_id.seq,
-                handle: file_system.create(path)?.into(),
+                handle: file_system.create(&path)?.into(),
                 format: default_format,
                 path_id,
                 reserved: false,
             });
-        }
-        let f = active_files.last().unwrap();
-        // If starting from active_files.emtpy(), we should reset the first file with
-        // given file format.
-        let writable_file = WritableFile {
-            seq: f.seq,
-            writer: build_file_writer(
+            Some(path)
+        } else {
+            None
+        };
+        let (file_seq, file_path_id, file_handle, initial_format) = {
+            let f = active_files.last().unwrap();
+            (f.seq, f.path_id, f.handle.clone(), f.format)
+        };
+        let mut reset_header = no_active_files;
+        let open_writer = (|| -> Result<WritableFile<F>> {
+            let file_size = file_handle.file_size()?;
+            reset_header = no_active_files || needs_header_reset(file_size, initial_format);
+            let file_format = if reset_header {
+                default_format
+            } else {
+                initial_format
+            };
+            // Persist the header (and directory entry) both when writing a new
+            // or reset header and when reopening an empty header-only file, so
+            // retries after a partial open or failed cleanup cannot bypass
+            // header durability.
+            let sync_header =
+                reset_header || file_size == LogFileFormat::encoded_len(file_format.version);
+            let mut writer = build_file_writer_with_size(
                 file_system.as_ref(),
-                f.handle.clone(),
-                f.format,
-                no_active_files, /* force_reset */
-            )?,
-            format: f.format,
+                file_handle.clone(),
+                file_format,
+                file_size,
+                reset_header,
+            )?;
+            if sync_header {
+                // File header must be persisted so power loss before a new
+                // entry is written does not leave an uninitialized or corrupt
+                // header on disk.
+                writer.try_sync()?;
+                try_sync_dir(&paths[file_path_id])?;
+            }
+            Ok(WritableFile {
+                seq: file_seq,
+                writer,
+                format: file_format,
+            })
+        })();
+        let writable_file = match open_writer {
+            Ok(w) => {
+                active_files.last_mut().unwrap().format = w.format;
+                w
+            }
+            Err(e) => {
+                if let Some(path) = created_path {
+                    drop(file_handle);
+                    drop(active_files);
+                    let _ = file_system.delete(&path);
+                } else if reset_header {
+                    let _ = file_handle.truncate(0);
+                }
+                return Err(e);
+            }
         };
 
         let (len, recycled_len) = (active_files.len(), recycled_files.len());
@@ -177,15 +224,9 @@ impl<F: FileSystem> SinglePipe<F> {
     fn sync_dir(&self, path_id: PathId) -> Result<()> {
         debug_assert!(!self.paths.is_empty());
 
-        // Skip syncing directory in Windows. Refer to badger's discussion for more
-        // detail: https://github.com/dgraph-io/badger/issues/699
-        //
         // Panic if sync calls fail, keep consistent with the behavior of
         // `LogFileWriter::sync()`.
-        #[cfg(not(windows))]
-        std::fs::File::open(PathBuf::from(&self.paths[path_id]))
-            .and_then(|d| d.sync_all())
-            .unwrap();
+        try_sync_dir(&self.paths[path_id]).unwrap();
         Ok(())
     }
 
@@ -553,6 +594,16 @@ impl<F: FileSystem> PipeLog for DualPipes<F> {
     }
 }
 
+/// Synchronizes directory metadata to the filesystem.
+#[allow(unused_variables)]
+pub(super) fn try_sync_dir(path: &Path) -> std::io::Result<()> {
+    // Skip syncing directory in Windows. Refer to badger's discussion for more
+    // detail: https://github.com/dgraph-io/badger/issues/699
+    #[cfg(not(windows))]
+    StdFile::open(path).and_then(|d| d.sync_all())?;
+    Ok(())
+}
+
 /// Fetch and return a valid `PathId` of the specific directories.
 pub(crate) fn find_available_dir(paths: &Paths, target_size: usize) -> PathId {
     fail_point!("file_pipe_log::force_choose_dir", |s| s
@@ -766,5 +817,313 @@ mod tests {
         let pipe_log = new_test_pipes(&cfg).unwrap();
         drop(pipe_log);
         assert!(new_test_pipes(&cfg).is_ok());
+    }
+
+    struct SyncCountingFileSystem {
+        inner: DefaultFileSystem,
+        synced_sizes: Arc<Mutex<std::collections::HashMap<PathBuf, Vec<usize>>>>,
+    }
+
+    impl SyncCountingFileSystem {
+        fn new() -> Self {
+            Self {
+                inner: DefaultFileSystem,
+                synced_sizes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            }
+        }
+
+        fn synced_sizes(&self, path: &Path) -> Vec<usize> {
+            self.synced_sizes
+                .lock()
+                .get(path)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    struct SyncCountingHandle {
+        inner: Arc<<DefaultFileSystem as FileSystem>::Handle>,
+        path: PathBuf,
+        synced_sizes: Arc<Mutex<std::collections::HashMap<PathBuf, Vec<usize>>>>,
+    }
+
+    impl crate::env::Handle for SyncCountingHandle {
+        fn truncate(&self, offset: usize) -> std::io::Result<()> {
+            self.inner.truncate(offset)
+        }
+
+        fn file_size(&self) -> std::io::Result<usize> {
+            self.inner.file_size()
+        }
+
+        fn sync(&self) -> std::io::Result<()> {
+            self.inner.sync()?;
+            let size = self.inner.file_size()?;
+            self.synced_sizes
+                .lock()
+                .entry(self.path.clone())
+                .or_default()
+                .push(size);
+            Ok(())
+        }
+    }
+
+    impl FileSystem for SyncCountingFileSystem {
+        type Handle = SyncCountingHandle;
+        type Reader = <DefaultFileSystem as FileSystem>::Reader;
+        type Writer = <DefaultFileSystem as FileSystem>::Writer;
+
+        fn create<P: AsRef<Path>>(&self, path: P) -> std::io::Result<Self::Handle> {
+            let p = path.as_ref().to_path_buf();
+            Ok(SyncCountingHandle {
+                inner: Arc::new(self.inner.create(&p)?),
+                path: p,
+                synced_sizes: self.synced_sizes.clone(),
+            })
+        }
+
+        fn open<P: AsRef<Path>>(&self, path: P, perm: Permission) -> std::io::Result<Self::Handle> {
+            let p = path.as_ref().to_path_buf();
+            Ok(SyncCountingHandle {
+                inner: Arc::new(self.inner.open(&p, perm)?),
+                path: p,
+                synced_sizes: self.synced_sizes.clone(),
+            })
+        }
+
+        fn delete<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
+            self.inner.delete(path)
+        }
+
+        fn rename<P: AsRef<Path>>(&self, src_path: P, dst_path: P) -> std::io::Result<()> {
+            self.inner.rename(src_path, dst_path)
+        }
+
+        fn new_reader(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Reader> {
+            self.inner.new_reader(handle.inner.clone())
+        }
+
+        fn new_writer(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Writer> {
+            self.inner.new_writer(handle.inner.clone())
+        }
+    }
+
+    fn read_file_format(path: &Path) -> LogFileFormat {
+        let bytes = std::fs::read(path).unwrap();
+        let mut slice = bytes.as_slice();
+        LogFileFormat::decode(&mut slice).unwrap()
+    }
+
+    #[test]
+    fn test_open_persists_initial_file_header() {
+        let dir = Builder::new()
+            .prefix("test_open_persists_initial_file_header")
+            .tempdir()
+            .unwrap();
+        let cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V2,
+            ..Default::default()
+        };
+        let fs = Arc::new(SyncCountingFileSystem::new());
+        let engine = crate::Engine::open_with_file_system(cfg, fs.clone()).unwrap();
+
+        let v2_len = LogFileFormat::encoded_len(Version::V2);
+        let append_path =
+            FileId::new(LogQueue::Append, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let rewrite_path =
+            FileId::new(LogQueue::Rewrite, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+
+        assert_eq!(
+            fs.synced_sizes(&append_path),
+            vec![v2_len],
+            "initial append log file header must be synced during open"
+        );
+        assert_eq!(
+            fs.synced_sizes(&rewrite_path),
+            vec![v2_len],
+            "initial rewrite log file header must be synced during open"
+        );
+        assert_eq!(
+            read_file_format(&append_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
+        assert_eq!(
+            read_file_format(&rewrite_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn test_broken_header_recovery_preserves_configured_format_and_syncs() {
+        let dir = Builder::new()
+            .prefix("test_broken_header_recovery_preserves_format")
+            .tempdir()
+            .unwrap();
+        let cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V2,
+            recovery_mode: crate::RecoveryMode::TolerateTailCorruption,
+            ..Default::default()
+        };
+        let engine = crate::Engine::open(cfg.clone()).unwrap();
+        drop(engine);
+
+        let append_path =
+            FileId::new(LogQueue::Append, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let rewrite_path =
+            FileId::new(LogQueue::Rewrite, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+
+        // Simulate a power-cut leaving zero-filled allocated header bytes on disk.
+        let v2_len = LogFileFormat::encoded_len(Version::V2);
+        std::fs::write(&append_path, vec![0u8; v2_len]).unwrap();
+        std::fs::write(&rewrite_path, vec![0u8; v2_len]).unwrap();
+
+        let fs = Arc::new(SyncCountingFileSystem::new());
+        let engine = crate::Engine::open_with_file_system(cfg, fs.clone()).unwrap();
+
+        assert_eq!(
+            read_file_format(&append_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
+        assert_eq!(
+            read_file_format(&rewrite_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
+        assert_eq!(
+            fs.synced_sizes(&append_path),
+            vec![0, v2_len],
+            "recovered append log must sync truncate(0) before syncing rewritten V2 header"
+        );
+        assert_eq!(
+            fs.synced_sizes(&rewrite_path),
+            vec![0, v2_len],
+            "recovered rewrite log must sync truncate(0) before syncing rewritten V2 header"
+        );
+        assert_eq!(
+            std::fs::metadata(&append_path).unwrap().len() as usize,
+            v2_len
+        );
+        assert_eq!(
+            std::fs::metadata(&rewrite_path).unwrap().len() as usize,
+            v2_len
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn test_reopen_preserves_existing_valid_v1_header_under_v2_config() {
+        let dir = Builder::new()
+            .prefix("test_reopen_preserves_v1_header")
+            .tempdir()
+            .unwrap();
+        let v1_cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V1,
+            enable_log_recycle: false,
+            ..Default::default()
+        };
+        let engine = crate::Engine::open(v1_cfg).unwrap();
+        drop(engine);
+
+        let append_path =
+            FileId::new(LogQueue::Append, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let rewrite_path =
+            FileId::new(LogQueue::Rewrite, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let v1_len = LogFileFormat::encoded_len(Version::V1);
+        assert_eq!(
+            std::fs::metadata(&append_path).unwrap().len() as usize,
+            v1_len
+        );
+        assert_eq!(
+            std::fs::metadata(&rewrite_path).unwrap().len() as usize,
+            v1_len
+        );
+
+        let v2_cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V2,
+            ..Default::default()
+        };
+        let engine = crate::Engine::open(v2_cfg).unwrap();
+        assert_eq!(
+            read_file_format(&append_path),
+            LogFileFormat::new(Version::V1, 0)
+        );
+        assert_eq!(
+            read_file_format(&rewrite_path),
+            LogFileFormat::new(Version::V1, 0)
+        );
+        drop(engine);
+    }
+
+    struct PrefilledCreateFileSystem {
+        inner: DefaultFileSystem,
+        prefill_bytes: usize,
+    }
+
+    impl FileSystem for PrefilledCreateFileSystem {
+        type Handle = <DefaultFileSystem as FileSystem>::Handle;
+        type Reader = <DefaultFileSystem as FileSystem>::Reader;
+        type Writer = <DefaultFileSystem as FileSystem>::Writer;
+
+        fn create<P: AsRef<Path>>(&self, path: P) -> std::io::Result<Self::Handle> {
+            std::fs::write(&path, vec![0xAAu8; self.prefill_bytes])?;
+            self.inner.create(path)
+        }
+
+        fn open<P: AsRef<Path>>(&self, path: P, perm: Permission) -> std::io::Result<Self::Handle> {
+            self.inner.open(path, perm)
+        }
+
+        fn delete<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
+            self.inner.delete(path)
+        }
+
+        fn rename<P: AsRef<Path>>(&self, src_path: P, dst_path: P) -> std::io::Result<()> {
+            self.inner.rename(src_path, dst_path)
+        }
+
+        fn new_reader(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Reader> {
+            self.inner.new_reader(handle)
+        }
+
+        fn new_writer(&self, handle: Arc<Self::Handle>) -> std::io::Result<Self::Writer> {
+            self.inner.new_writer(handle)
+        }
+    }
+
+    #[test]
+    fn test_open_truncates_stale_tail_from_prefilled_create() {
+        let dir = Builder::new()
+            .prefix("test_open_truncates_stale_tail_from_prefilled_create")
+            .tempdir()
+            .unwrap();
+        let cfg = Config {
+            dir: dir.path().to_str().unwrap().to_owned(),
+            format_version: Version::V2,
+            ..Default::default()
+        };
+        let fs = Arc::new(PrefilledCreateFileSystem {
+            inner: DefaultFileSystem,
+            prefill_bytes: 512,
+        });
+        let pipe =
+            new_test_pipe(&cfg, vec![dir.path().to_path_buf()], LogQueue::Append, fs).unwrap();
+        drop(pipe);
+
+        let append_path =
+            FileId::new(LogQueue::Append, DEFAULT_FIRST_FILE_SEQ).build_file_path(dir.path());
+        let v2_len = LogFileFormat::encoded_len(Version::V2);
+        assert_eq!(
+            std::fs::metadata(&append_path).unwrap().len() as usize,
+            v2_len,
+            "close must truncate stale trailing bytes from a non-empty newly created file"
+        );
+        assert_eq!(
+            read_file_format(&append_path),
+            LogFileFormat::new(Version::V2, 0)
+        );
     }
 }

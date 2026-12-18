@@ -18,6 +18,13 @@ use super::format::LogFileFormat;
 /// Maximum number of bytes to allocate ahead.
 const FILE_ALLOCATE_SIZE: usize = 2 * 1024 * 1024;
 
+/// Returns `true` if a file of `file_size` bytes does not yet hold a complete
+/// header for `format` and must have its header written.
+#[inline]
+pub(super) fn needs_header_reset(file_size: usize, format: LogFileFormat) -> bool {
+    file_size < LogFileFormat::encoded_len(format.version)
+}
+
 /// Builds a file writer.
 ///
 /// # Arguments
@@ -31,8 +38,19 @@ pub(super) fn build_file_writer<F: FileSystem>(
     format: LogFileFormat,
     force_reset: bool,
 ) -> Result<LogFileWriter<F>> {
+    let file_size = handle.file_size()?;
+    build_file_writer_with_size(system, handle, format, file_size, force_reset)
+}
+
+pub(super) fn build_file_writer_with_size<F: FileSystem>(
+    system: &F,
+    handle: Arc<F::Handle>,
+    format: LogFileFormat,
+    file_size: usize,
+    force_reset: bool,
+) -> Result<LogFileWriter<F>> {
     let writer = system.new_writer(handle.clone())?;
-    LogFileWriter::open(handle, writer, format, force_reset)
+    LogFileWriter::open_with_size(handle, writer, format, file_size, force_reset)
 }
 
 /// Append-only writer for log file. It also handles the file header write.
@@ -46,13 +64,13 @@ pub struct LogFileWriter<F: FileSystem> {
 // All APIs provided by `LogFileWriter` are fail-safe, i.e. caller can continue
 // using the same "writer" even if the previous operation failed.
 impl<F: FileSystem> LogFileWriter<F> {
-    fn open(
+    fn open_with_size(
         handle: Arc<F::Handle>,
         writer: F::Writer,
         format: LogFileFormat,
+        file_size: usize,
         force_reset: bool,
     ) -> Result<Self> {
-        let file_size = handle.file_size()?;
         let mut f = Self {
             handle,
             writer,
@@ -60,7 +78,7 @@ impl<F: FileSystem> LogFileWriter<F> {
             capacity: file_size,
         };
         // TODO: add tests for file_size in [header_len, max_encoded_len].
-        if file_size < LogFileFormat::encoded_len(format.version) || force_reset {
+        if needs_header_reset(file_size, format) || force_reset {
             f.write_header(format)?;
         } else {
             f.writer.seek(SeekFrom::Start(file_size as u64))?;
@@ -123,7 +141,7 @@ impl<F: FileSystem> LogFileWriter<F> {
         Ok(())
     }
 
-    fn try_sync(&mut self) -> IoResult<()> {
+    pub(super) fn try_sync(&mut self) -> IoResult<()> {
         let _t = StopWatch::new(&*LOG_SYNC_DURATION_HISTOGRAM);
         self.handle.sync()
     }
