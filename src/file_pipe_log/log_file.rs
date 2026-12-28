@@ -123,7 +123,7 @@ impl<F: FileSystem> LogFileWriter<F> {
         Ok(())
     }
 
-    fn try_sync(&mut self) -> IoResult<()> {
+    pub(super) fn try_sync(&mut self) -> IoResult<()> {
         let _t = StopWatch::new(&*LOG_SYNC_DURATION_HISTOGRAM);
         self.handle.sync()
     }

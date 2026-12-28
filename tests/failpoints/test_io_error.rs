@@ -34,6 +34,105 @@ fn test_file_open_error() {
 }
 
 #[test]
+fn test_file_open_sync_error() {
+    let dir = tempfile::Builder::new()
+        .prefix("test_file_open_sync_error")
+        .tempdir()
+        .unwrap();
+    let cfg = Config {
+        dir: dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        ..Default::default()
+    };
+    let fs = Arc::new(ObfuscatedFileSystem::default());
+    let append_path = FileId::new(LogQueue::Append, 1).build_file_path(dir.path());
+    let rewrite_path = FileId::new(LogQueue::Rewrite, 1).build_file_path(dir.path());
+
+    // Failure on the first file (Append queue) must fail open and delete the
+    // newly created file so a retry while sync is still failing also fails.
+    {
+        let _f = FailGuard::new("log_fd::sync::err", "return");
+        assert!(matches!(
+            Engine::open_with_file_system(cfg.clone(), fs.clone()),
+            Err(Error::Io(_))
+        ));
+        assert!(!append_path.exists());
+        assert!(!rewrite_path.exists());
+        assert!(matches!(
+            Engine::open_with_file_system(cfg.clone(), fs.clone()),
+            Err(Error::Io(_))
+        ));
+        assert!(!append_path.exists());
+        assert!(!rewrite_path.exists());
+    }
+
+    // Partial initialization: Append queue succeeds (1st sync), Rewrite queue
+    // fails (2nd sync) and deletes its unsynced initial file, so retrying while
+    // sync is still failing continues to fail on Rewrite.
+    let partial_dir = tempfile::Builder::new()
+        .prefix("test_file_open_partial_sync_error")
+        .tempdir()
+        .unwrap();
+    let partial_cfg = Config {
+        dir: partial_dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        ..Default::default()
+    };
+    let partial_append = FileId::new(LogQueue::Append, 1).build_file_path(partial_dir.path());
+    let partial_rewrite = FileId::new(LogQueue::Rewrite, 1).build_file_path(partial_dir.path());
+    {
+        let _f = FailGuard::new("log_fd::sync::err", "1*off->return");
+        assert!(matches!(
+            Engine::open_with_file_system(partial_cfg.clone(), fs.clone()),
+            Err(Error::Io(_))
+        ));
+        assert!(partial_append.exists());
+        assert!(!partial_rewrite.exists());
+        assert!(matches!(
+            Engine::open_with_file_system(partial_cfg.clone(), fs.clone()),
+            Err(Error::Io(_))
+        ));
+        assert!(partial_append.exists());
+        assert!(!partial_rewrite.exists());
+    }
+    let engine = Engine::open_with_file_system(partial_cfg, fs.clone()).unwrap();
+    assert!(partial_append.exists());
+    assert!(partial_rewrite.exists());
+    drop(engine);
+
+    // Once the fault clears on the first dir, open recovers cleanly.
+    let engine = Engine::open_with_file_system(cfg, fs).unwrap();
+    assert!(append_path.exists());
+    assert!(rewrite_path.exists());
+    drop(engine);
+}
+
+#[test]
+fn test_broken_aligned_v2_header_recovery() {
+    let aligned_dir = tempfile::Builder::new()
+        .prefix("test_broken_aligned_v2_header")
+        .tempdir()
+        .unwrap();
+    let aligned_cfg = Config {
+        dir: aligned_dir.path().to_str().unwrap().to_owned(),
+        format_version: Version::V2,
+        recovery_mode: RecoveryMode::TolerateTailCorruption,
+        ..Default::default()
+    };
+    let _f = FailGuard::new("file_pipe_log::open::force_set_alignment", "return");
+    let engine = Engine::open(aligned_cfg.clone()).unwrap();
+    drop(engine);
+
+    let rw_path = FileId::new(LogQueue::Rewrite, 1).build_file_path(aligned_dir.path());
+    let expected_header = std::fs::read(&rw_path).unwrap();
+    std::fs::write(&rw_path, vec![0u8; expected_header.len()]).unwrap();
+
+    let engine = Engine::open(aligned_cfg).unwrap();
+    assert_eq!(std::fs::read(&rw_path).unwrap(), expected_header);
+    drop(engine);
+}
+
+#[test]
 fn test_file_read_error() {
     let dir = tempfile::Builder::new()
         .prefix("test_file_read_error")

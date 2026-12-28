@@ -28,6 +28,7 @@ use super::format::{
 use super::log_file::build_file_reader;
 use super::pipe::{
     DEFAULT_FIRST_FILE_SEQ, DualPipes, File, PathId, Paths, SinglePipe, find_available_dir,
+    try_sync_dir,
 };
 use super::reader::LogItemBatchFileReader;
 
@@ -248,24 +249,49 @@ impl<F: FileSystem> DualPipesBuilder<F> {
 
     fn scan_dir(&mut self, dir: &str, lock: bool) -> Result<()> {
         let dir = Path::new(dir);
-        if !dir.exists() {
+        let created = if !dir.exists() {
             if lock {
                 info!("Create raft log directory: {}", dir.display());
                 fs::create_dir(dir)?;
-                self.dir_locks.push(lock_dir(dir)?);
+                true
+            } else {
+                self.dirs.push(dir.to_path_buf());
+                return Ok(());
             }
-            self.dirs.push(dir.to_path_buf());
-            return Ok(());
-        }
+        } else {
+            false
+        };
         if !dir.is_dir() {
             return Err(box_err!("Not directory: {}", dir.display()));
         }
         if lock {
             self.dir_locks.push(lock_dir(dir)?);
+            if created {
+                if let Some(parent) = dir.parent() {
+                    let parent = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    if let Err(e) = try_sync_dir(parent) {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            warn!(
+                                "failed to sync parent directory {} after creating {}: {e}",
+                                parent.display(),
+                                dir.display()
+                            );
+                        } else {
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
         }
         self.dirs.push(dir.to_path_buf());
         let path_id = self.dirs.len() - 1;
 
+        // Scan even when we just created `dir`, in case another instance raced
+        // between `create_dir` and `lock_dir`.
         fs::read_dir(dir)?.try_for_each(|e| -> Result<()> {
             let dir_entry = e?;
             let p = dir_entry.path();
